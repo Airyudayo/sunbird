@@ -19,15 +19,8 @@ use std::{
    },
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
+use phoenix_hook::image::Image;
 use phoenix_sigs::{
-   desktop::{
-      Prologue,
-      Prologues,
-   },
    index::Index,
    locate::{
       message::{
@@ -275,7 +268,6 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
    let Some(orig) = (unsafe {
       crate::hook::<RenderRowFn>(
          image,
-         |pro| pro.row,
          render_row,
          render_row_detour as *const () as usize,
          "desktop accessories: MessageRow hook failed",
@@ -309,11 +301,6 @@ fn install_body_tint(image: &Image<'static>, ix: &Index<'_>, render_row: usize) 
    let (body_fn, msg_id_off) = (body.func, body.message_id);
    BODY_MSG_ID_OFFSET.store(msg_id_off, Ordering::Release);
    ROW_COLORS_OFFSET.store(colors_off, Ordering::Release);
-   let pick: fn(Prologues) -> Prologue = if Prologues::of(Abi::of(image)).row.at(image, body_fn) {
-      |pro| pro.row
-   } else {
-      |pro| pro.frame
-   };
 
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `build_body_detour` matches `build_message_body`'s verified 6-argument
@@ -321,7 +308,6 @@ fn install_body_tint(image: &Image<'static>, ix: &Index<'_>, render_row: usize) 
    let Some(orig) = (unsafe {
       crate::hook::<BuildMessageBodyFn>(
          image,
-         pick,
          body_fn,
          build_body_detour as *const () as usize,
          "desktop accessories: message body tint hook failed",
@@ -401,6 +387,12 @@ unsafe extern "C" fn render_row_detour(
    let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
       return sret;
    };
+   if !row.is_null() {
+      let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
+      // SAFETY: `row` is Discord's live `&MessageRow`, see below.
+      let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
+      double_click::pane::note(message_id, &[a2]);
+   }
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
@@ -480,7 +472,6 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &Index<'_>) {
       let Some(orig) = (unsafe {
          crate::hook::<OptimisticDeleteFn>(
             image,
-            |pro| pro.frame,
             func,
             DETOURS[index] as *const () as usize,
             "desktop accessories: optimistic delete hook failed",
@@ -617,7 +608,6 @@ mod arm64 {
       let Some(orig) = (unsafe {
          crate::hook::<RenderFn>(
             image,
-            |pro| pro.frame,
             row.func,
             detour as *const () as usize,
             "desktop accessories: MessageRow hook failed",
@@ -664,7 +654,6 @@ mod arm64 {
       let Some(orig) = (unsafe {
          crate::hook::<BodyFn>(
             image,
-            |pro| pro.frame,
             func,
             body_detour as *const () as usize,
             "desktop accessories: message body tint hook failed",
@@ -762,6 +751,11 @@ mod arm64 {
          unsafe { message_id(row) }
       };
       let valid = (1 << 32..1 << 63).contains(&id);
+      if valid {
+         // `x1` is the frame pointer x86 passes third; the next two are tried
+         // too since this ABI is untested.
+         crate::double_click::pane::note(id, &[a1, a2, a3]);
+      }
       let prev = RENDERING.with(|slot| slot.replace(if valid { id } else { 0 }));
       crate::headers::arm64::clear_last_name_node();
       // SAFETY: forwards every register and the stack words to the render.

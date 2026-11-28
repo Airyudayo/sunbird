@@ -7,7 +7,10 @@
 //! ([`crate::Platform::update_loader`]).
 
 use std::{
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      BTreeSet,
+   },
    fs,
    path::Path,
    sync::{
@@ -21,7 +24,7 @@ use std::{
 use crate::{
    Notice,
    permissions::{
-      Declared,
+      Permission,
       Permissions,
    },
 };
@@ -192,11 +195,9 @@ pub fn fetch_catalog() {
 }
 
 /// Installs a plugin the site lists. Site plugins can call API an older loader
-/// lacks, so platforms with an in-app loader updater wait until the loader is
-/// current.
+/// lacks, so they wait until the loader is current.
 pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
-   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
-   if updates_loader && let Some(version) = found().and_then(|update| update.loader) {
+   if let Some(version) = found().and_then(|update| update.loader) {
       return Err(crate::Error::LoaderOutdated { version });
    }
    crate::install(&format!("{ASSETS}plugins/{name}.js"))
@@ -216,11 +217,15 @@ fn query() -> Result<Option<Update>, String> {
    let site =
       serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
    let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
-   // Plugins come along with a loader update, so one tap brings both.
+   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
+   // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
+   // site's plugins would run on this older loader, so they wait for the new one.
+   let plugins_wait = loader.is_some() && !updates_loader;
    let mut plugins = Vec::new();
    let mut plugin_crcs = BTreeMap::new();
    for plugin in crate::plugins() {
-      if let Some(&crc) = site.plugins.get(&plugin.name)
+      if !plugins_wait
+         && let Some(&crc) = site.plugins.get(&plugin.name)
          && crate::source(&plugin.name)
             .is_some_and(|source| crc32fast::hash(source.as_bytes()) != crc)
       {
@@ -320,6 +325,17 @@ pub fn check_and_notify() {
          return;
       },
    };
+   let restored = restore_permissions(&update);
+   if !restored.is_empty() {
+      log::info!("restored permissions of {restored:?}");
+      forget_updated(&restored);
+      if let Some(platform) = crate::platform() {
+         platform.notify(Notice::PluginsUpdated(&restored));
+      }
+   }
+   let Some(update) = found() else {
+      return;
+   };
    log::info!(
       "update available: loader {:?}, plugins {:?}",
       update.loader,
@@ -398,12 +414,13 @@ pub fn apply() {
             platform.update_loader(slot, version, &update);
             return;
          }
-         if update.plugins.is_empty() {
-            let msg = format!("Sunbird {version} is available — restart Sunbird to update.");
-            slot.finish(Some(msg.clone()));
-            crate::toast(&msg);
-            return;
-         }
+         let msg = format!(
+            "Sunbird {version} is available, {}.",
+            platform.loader_update_hint()
+         );
+         slot.finish(Some(msg.clone()));
+         crate::toast(&msg);
+         return;
       }
       let mut updated_plugins = Vec::new();
       let mut failed = Vec::new();
@@ -426,21 +443,7 @@ pub fn apply() {
                },
             }
          }
-         // Drop successfully updated plugins from FOUND.
-         {
-            let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(pending) = guard.as_mut() {
-               pending
-                  .plugins
-                  .retain(|name| !updated_plugins.contains(name));
-               pending
-                  .plugin_crcs
-                  .retain(|name, _| !updated_plugins.contains(name));
-               if pending.loader.is_none() && pending.plugins.is_empty() {
-                  *guard = None;
-               }
-            }
-         }
+         forget_updated(&updated_plugins);
       }
 
       // A failed plugin used to go unreported whenever the loader update below
@@ -462,20 +465,70 @@ pub fn apply() {
    });
 }
 
+/// Drops `updated` from what [`found`] still offers.
+fn forget_updated(updated: &[String]) {
+   let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(pending) = guard.as_mut() {
+      pending.plugins.retain(|name| !updated.contains(name));
+      pending
+         .plugin_crcs
+         .retain(|name, _| !updated.contains(name));
+      if pending.loader.is_none() && pending.plugins.is_empty() {
+         *guard = None;
+      }
+   }
+}
+
+/// Copies from before the `@permissions` line load with no permissions, so an
+/// update that declares some installs at launch instead of waiting for a tap.
+fn restore_permissions(update: &Update) -> Vec<String> {
+   if update.loader.is_some() {
+      return Vec::new();
+   }
+   let declares = |source: &str| {
+      source
+         .parse::<Permissions>()
+         .is_ok_and(|permissions| !permissions.declared().is_empty())
+   };
+   let mut restored = Vec::new();
+   for name in &update.plugins {
+      if crate::source(name).is_none_or(|source| declares(&source)) {
+         continue;
+      }
+      let installed =
+         download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
+            if !declares(&source) {
+               return Ok(false);
+            }
+            install_update(name, source).map(|()| true)
+         });
+      match installed {
+         Ok(true) => restored.push(name.clone()),
+         Ok(false) => {},
+         Err(err) => log::error!("restoring {name}'s permissions failed: {err}"),
+      }
+   }
+   restored
+}
+
 fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
-   let source = download_plugin(name, expected_crc)?;
+   install_update(name, download_plugin(name, expected_crc)?)
+}
+
+fn install_update(name: &str, source: String) -> Result<(), String> {
    if let Some(min) = crate::Header::from(source.as_str()).min_sunbird
       && outdated(&min)
    {
-      return Err(format!("needs Sunbird {min}, update Phoenix Unlock first"));
+      return Err(format!("needs Sunbird {min}, update Sunbird first"));
    }
    same_reach(name, &source)?;
    crate::save_source(name, source).map_err(|err| err.to_string())
 }
 
 /// Refuses an update that declares more than the running copy and the
-/// bundled one, since the user agreed only to what those reach. Copies from
-/// before permission lines declare nothing, and would otherwise never update.
+/// bundled one, since the user agreed only to what those reach. A running
+/// copy that declares nothing was installed before the `@permissions` line,
+/// so its update takes what it declares.
 fn same_reach(name: &str, source: &str) -> Result<(), String> {
    let Some(running) = crate::source(name) else {
       return Ok(());
@@ -483,23 +536,30 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
    let newer = source
       .parse::<Permissions>()
       .map_err(|err| err.to_string())?;
-   let widened = |copy: &str| {
+   let parse = |copy: &str| {
       copy
          .parse::<Permissions>()
-         .unwrap_or_else(|_| Permissions::Declared(Declared::default()))
-         .widened(&newer)
+         .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new()))
    };
-   let mut added = widened(&running);
+   let current = parse(&running);
+   if current.declared().is_empty() {
+      return Ok(());
+   }
+   let mut added = current.widened(&newer);
    if let Some(bundled) = crate::bundled_source(name) {
-      let past_bundled = widened(&bundled);
-      added.retain(|grant| past_bundled.contains(grant));
+      let past_bundled = parse(&bundled).widened(&newer);
+      added.retain(|permission| past_bundled.contains(permission));
    }
    if added.is_empty() {
       return Ok(());
    }
    Err(format!(
       "the update asks for {}, remove it and install it again from the plugin list to allow that",
-      added.join(", ")
+      added
+         .iter()
+         .map(Permission::to_string)
+         .collect::<Vec<_>>()
+         .join(" ")
    ))
 }
 

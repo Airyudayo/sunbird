@@ -10,22 +10,27 @@
 
 mod accessories;
 mod badges;
+mod call_idle;
+mod client_commands;
+mod commands;
 mod composer;
 mod config;
 mod context_menu;
-#[cfg(target_arch = "x86_64")]
 mod counts;
 mod discord;
+mod discord_version;
 mod double_click;
 mod emoji;
 mod fetch;
 mod gateway_send;
 mod gpui;
+mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
 mod icons;
 mod js;
+pub mod mana_theme;
 mod members;
 mod message;
 mod modal;
@@ -41,10 +46,11 @@ mod shortcuts;
 mod sidebar;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod soundshare_fix;
+mod spotify;
 mod staff;
+mod sticker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stream_override;
-mod theme_css;
 mod toolbar;
 
 use std::{
@@ -61,10 +67,7 @@ use std::{
    time::Duration,
 };
 
-use phoenix_hook::{
-   image::Image,
-   x86::Abi,
-};
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    Error,
    Notice,
@@ -91,10 +94,6 @@ use phoenix_runtime::{
    },
 };
 use phoenix_sigs::{
-   desktop::{
-      Prologue,
-      Prologues,
-   },
    index::{
       Index,
       Isa,
@@ -150,8 +149,8 @@ struct HealthReply {
 /// what they locate stays off.
 pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os = "macos")));
 
-/// Hooks `target` with `detour` past the prologue `pick` chooses, and returns
-/// the trampoline as `F`, or logs the error after `what`.
+/// Hooks `target` with `detour` and returns the trampoline as `F`, or logs the
+/// error after `what`.
 ///
 /// # Safety
 ///
@@ -159,15 +158,13 @@ pub(crate) const X86_CODE: bool = cfg!(all(target_arch = "x86_64", not(target_os
 /// is its function pointer type.
 pub(crate) unsafe fn hook<F: Copy>(
    image: &Image<'static>,
-   pick: impl FnOnce(Prologues) -> Prologue,
    target: usize,
    detour: usize,
    what: &str,
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
-   let prologue = pick(Prologues::of(Abi::of(image)));
    // SAFETY: forwarded from the caller.
-   match unsafe { image.hook_entry(target, prologue.pattern, prologue.len, detour) } {
+   match unsafe { image.hook_entry(target, detour) } {
       // SAFETY: the trampoline runs `target`'s displaced instructions, so it
       // has `F`'s ABI.
       Ok(trampoline) => Some(unsafe { std::mem::transmute_copy::<usize, F>(&trampoline) }),
@@ -188,19 +185,17 @@ pub(crate) unsafe fn hook<F: Copy>(
 /// sret ABI, and `F` is its function pointer type.
 pub(crate) unsafe fn hook_sret<F: Copy>(
    image: &Image<'static>,
-   pick: impl FnOnce(Prologues) -> Prologue,
    target: usize,
    detour: usize,
    what: &str,
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
-   let prologue = pick(Prologues::of(Abi::of(image)));
    // SAFETY: forwarded from the caller.
    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   let hooked = unsafe { image.hook_sret_entry(target, prologue.pattern, prologue.len, detour) };
+   let hooked = unsafe { image.hook_sret_entry(target, detour) };
    // SAFETY: forwarded from the caller.
    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-   let hooked = unsafe { image.hook_entry(target, prologue.pattern, prologue.len, detour) };
+   let hooked = unsafe { image.hook_entry(target, detour) };
    let orig = match hooked {
       Ok(orig) => orig,
       Err(err) => {
@@ -236,13 +231,10 @@ pub fn prepare() -> Result<(), Error> {
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image);
    settings::install(&image, &ix);
-   // macOS falls back to a settings window and AppKit panels without them.
-   if X86_CODE {
-      critical(
-         "gpui",
-         require(gpui::located(), "GPUI builders did not decode"),
-      );
-   }
+   critical(
+      "gpui",
+      require(gpui::located(), "GPUI builders did not decode"),
+   );
    critical(
       "settings",
       require(
@@ -256,12 +248,10 @@ pub fn prepare() -> Result<(), Error> {
    modal::install(&image);
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
-   if X86_CODE {
-      critical("modal", modal);
-   } else {
-      health::record("modal", health::Kind::Feature, modal);
-   }
-   feature("context_menu", || context_menu::install(&image));
+   critical("modal", modal);
+   feature("context_menu", || context_menu::install(&image, &ix));
+   feature("double_click", || double_click::pane::install(&ix));
+   feature("client_commands", || client_commands::install(&image, &ix));
    // Before accessories hooks `MessageRow::render`, whose prologue the header
    // locators check.
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
@@ -270,21 +260,28 @@ pub fn prepare() -> Result<(), Error> {
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&image));
-      #[cfg(target_arch = "x86_64")]
-      feature("counts", || counts::install(&image));
    } else {
       #[cfg(target_os = "macos")]
       feature("headers", || headers::arm64::install(&image));
    }
+   feature("counts", || counts::install(&image, &ix));
    feature("icons", || icons::install(&image));
    feature("composer", || composer::install(&image));
-   feature("sidebar", || sidebar::install(&image));
-   feature("toolbar", || toolbar::install(&image));
+   feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("spotify", || spotify::install(&ix));
+   feature("sidebar", || sidebar::install(&image, &ix));
+   feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
-   #[cfg(windows)]
-   feature("gpui_theme", || gpui_theme::install(&image));
+   feature("sticker", || sticker::install(&image, &ix));
+   feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
+   feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
+   feature("gpui_font", || gpui_font::install(&image, &ix));
+   feature("mana_theme", || mana_theme::install(&image, &ix));
+   feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   #[cfg(target_os = "linux")]
+   feature("shortcuts", shortcuts::linux::install);
    let registry = phoenix_runtime::hook(&image);
    critical(
       "gateway",
@@ -302,7 +299,7 @@ pub fn prepare() -> Result<(), Error> {
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
-      feature("ready", || ready::install(&image));
+      feature("ready", || ready::install(&image, &ix));
    }
    #[cfg(target_os = "macos")]
    feature("message_writer", || message::writer::install(&image));
@@ -328,6 +325,7 @@ pub fn open_gate_only() -> Result<(), Error> {
 
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+   mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
    let prepared = PREPARED
@@ -501,6 +499,25 @@ impl Platform for Desktop {
       discord::authorize(request)
    }
 
+   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
+      client_commands::run(request).map_err(|err| {
+         match err {
+            client_commands::Error::Unavailable => DiscordError::NoCommands,
+            client_commands::Error::Pending => {
+               DiscordError::CommandPending {
+                  name: name.to_owned(),
+               }
+            },
+            client_commands::Error::Reply => {
+               DiscordError::Command {
+                  name:    name.to_owned(),
+                  message: "the reply is not UTF-8".to_owned(),
+               }
+            },
+         }
+      })
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;
@@ -559,6 +576,7 @@ impl Platform for Desktop {
          phoenix_ui_desktop::DEVTOOLS_SHORTCUT
       );
       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
+      std::thread::spawn(discord_version::check);
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
@@ -650,12 +668,227 @@ impl Platform for Desktop {
                modal_rendered: modal::rendered(),
             }))
          },
+         // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
+         // for developing plugins. Like `/eval`, it acts as the account.
+         ("POST", "/commands") => Some(command_route(&request.body)),
+         ("GET", "/themes/tokens") => {
+            let names = remote::query_param(&request.query, "names").and_then(|raw| {
+               let list: Vec<String> = raw
+                  .split(',')
+                  .map(|part| part.trim().to_owned())
+                  .filter(|part| !part.is_empty())
+                  .collect();
+               (!list.is_empty()).then_some(list)
+            });
+            Some(remote::ok_json(&mana_theme::debug_tokens(names.as_deref())))
+         },
+         ("POST", "/themes/reload") => {
+            #[derive(serde::Serialize)]
+            struct ReloadReply {
+               reloaded: bool,
+               active:   bool,
+            }
+            if mana_theme::is_supported() {
+               match mana_theme::reload_active() {
+                  Ok(reloaded) => {
+                     Some(remote::ok_json(&ReloadReply {
+                        reloaded: reloaded.is_some(),
+                        active:   reloaded.unwrap_or(false),
+                     }))
+                  },
+                  Err(err) => Some(remote::err("400 Bad Request", &err)),
+               }
+            } else {
+               Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ))
+            }
+         },
+         ("GET", "/themes/quick-css") => {
+            #[derive(serde::Serialize)]
+            struct QuickCssReply {
+               quick_css: String,
+            }
+            Some(remote::ok_json(&QuickCssReply {
+               quick_css: mana_theme::quick_css(),
+            }))
+         },
+         ("POST", "/themes/quick-css") => {
+            #[derive(serde::Deserialize)]
+            struct QuickCssBody {
+               css: String,
+            }
+            #[derive(serde::Serialize)]
+            struct QuickCssSaved {
+               saved: bool,
+            }
+            if !mana_theme::is_supported() {
+               return Some(remote::err(
+                  "503 Service Unavailable",
+                  "themes are not supported on this build",
+               ));
+            }
+            let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(&request.body) else {
+               return Some(remote::err(
+                  "400 Bad Request",
+                  "expected JSON body {\"css\": \"...\"}",
+               ));
+            };
+            match mana_theme::set_quick_css(&parsed.css) {
+               Ok(()) => Some(remote::ok_json(&QuickCssSaved { saved: true })),
+               Err(err) => Some(remote::err("409 Conflict", &err)),
+            }
+         },
+         #[cfg(all(target_os = "macos", debug_assertions))]
+         ("GET", "/ui/screen") => Some(screen()),
+         #[cfg(all(target_os = "macos", debug_assertions))]
+         ("POST", "/ui/input") => Some(input(&request.body)),
          _ => None,
       }
    }
 
    fn routes(&self) -> &'static str {
-      ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health"
+      if cfg!(all(target_os = "macos", debug_assertions)) {
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
+          /ui/screen, POST /ui/input"
+      } else {
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
+          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+      }
+   }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn screen() -> remote::Reply {
+   phoenix_ui_desktop::input::screenshot().map_or_else(
+      || remote::err("503 Service Unavailable", "no window to capture"),
+      |png| ("200 OK", "image/png", png),
+   )
+}
+
+/// One input for `POST /ui/input`, in points from the window's top left.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Input {
+   Click {
+      x:     f64,
+      y:     f64,
+      #[serde(default)]
+      count: u8,
+      #[serde(default)]
+      right: bool,
+   },
+   Scroll {
+      x:  f64,
+      y:  f64,
+      #[serde(default)]
+      dx: i32,
+      dy: i32,
+   },
+   Text {
+      text: String,
+   },
+   Key {
+      key:  KeyName,
+      #[serde(default)]
+      mods: Vec<Modifier>,
+   },
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Modifier {
+   Shift,
+   Control,
+   Option,
+   Command,
+}
+
+/// A named key, or one character like `"k"`.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum KeyName {
+   Named(NamedKey),
+   Char(char),
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NamedKey {
+   Return,
+   Tab,
+   Escape,
+   Backspace,
+   Delete,
+   Left,
+   Right,
+   Down,
+   Up,
+   Home,
+   End,
+   PageUp,
+   PageDown,
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn input(body: &[u8]) -> remote::Reply {
+   use phoenix_ui_desktop::input::{
+      Key,
+      modifier,
+   };
+   let Ok(input) = serde_json::from_slice::<Input>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected a click, scroll, text or key input",
+      );
+   };
+   let done = match input {
+      Input::Click { x, y, count, right } => phoenix_ui_desktop::input::click(x, y, count, right),
+      Input::Scroll { x, y, dx, dy } => phoenix_ui_desktop::input::scroll(x, y, dx, dy),
+      Input::Text { text } => phoenix_ui_desktop::input::type_text(&text),
+      Input::Key { key, mods } => {
+         let key = match key {
+            KeyName::Char(char) => Key::Char(char),
+            KeyName::Named(named) => {
+               match named {
+                  NamedKey::Return => Key::Return,
+                  NamedKey::Tab => Key::Tab,
+                  NamedKey::Escape => Key::Escape,
+                  NamedKey::Backspace => Key::Backspace,
+                  NamedKey::Delete => Key::Delete,
+                  NamedKey::Left => Key::Left,
+                  NamedKey::Right => Key::Right,
+                  NamedKey::Down => Key::Down,
+                  NamedKey::Up => Key::Up,
+                  NamedKey::Home => Key::Home,
+                  NamedKey::End => Key::End,
+                  NamedKey::PageUp => Key::PageUp,
+                  NamedKey::PageDown => Key::PageDown,
+               }
+            },
+         };
+         let flags = mods.into_iter().fold(0, |flags, held| {
+            flags
+               | match held {
+                  Modifier::Shift => modifier::SHIFT,
+                  Modifier::Control => modifier::CONTROL,
+                  Modifier::Option => modifier::OPTION,
+                  Modifier::Command => modifier::COMMAND,
+               }
+         });
+         phoenix_ui_desktop::input::press(key, flags)
+      },
+   };
+   if done {
+      remote::ok_json(&Done::Started)
+   } else {
+      remote::err("503 Service Unavailable", "no window to send input to")
    }
 }
 
@@ -761,4 +994,17 @@ fn update_macos_loader(
          failed_plugins.join("; ")
       )
    })
+}
+
+/// Runs the JSON command in `body` for the debug shell's `POST /commands`.
+fn command_route(body: &[u8]) -> remote::Reply {
+   match client_commands::run(&String::from_utf8_lossy(body)) {
+      Ok(reply) => {
+         serde_json::from_str::<serde_json::Value>(&reply).map_or_else(
+            |_| remote::err("502 Bad Gateway", "the command answered with invalid JSON"),
+            |reply| remote::ok_json(&reply),
+         )
+      },
+      Err(err) => remote::err("409 Conflict", &format!("{err:?}")),
+   }
 }

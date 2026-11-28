@@ -36,6 +36,13 @@ use phoenix_sigs::desktop::{
    icon_names,
    layout,
 };
+use phoenix_sigs::{
+   index::Index,
+   locate::menu::{
+      self,
+      SubmenuLayout,
+   },
+};
 
 use crate::{
    double_click,
@@ -92,6 +99,8 @@ struct MenuSymbols {
    layout:            MenuLayout,
    /// Where `with_id` keeps a short id inline, its length byte first.
    id_offset:         Option<usize>,
+   /// Without it, plugin submenus show their items inline.
+   submenu:           Option<SubmenuLayout>,
 }
 
 // SAFETY: function pointers and plain struct offsets into `Discord.exe`.
@@ -110,6 +119,8 @@ pub struct ActionMeta {
    pub danger:      bool,
    pub priority:    i32,
    pub has_visible: bool,
+   /// The action whose submenu this one sits in.
+   pub parent:      Option<u64>,
 }
 
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -126,9 +137,25 @@ struct PendingClick {
 
 const MAX_PENDING_CLICKS: usize = 512;
 
-struct ClickTable {
+struct ClickTable<T = PendingClick> {
    order: VecDeque<u64>,
-   map:   HashMap<u64, PendingClick>,
+   map:   HashMap<u64, T>,
+}
+
+impl<T> ClickTable<T> {
+   /// Keeps `value` under a fresh token, forgetting the oldest past
+   /// [`MAX_PENDING_CLICKS`].
+   fn insert(&mut self, value: T) -> u64 {
+      let token = NEXT_CLICK_TOKEN.fetch_add(1, Ordering::Relaxed);
+      while self.order.len() >= MAX_PENDING_CLICKS {
+         if let Some(old) = self.order.pop_front() {
+            self.map.remove(&old);
+         }
+      }
+      self.order.push_back(token);
+      self.map.insert(token, value);
+      token
+   }
 }
 
 static NEXT_CLICK_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -139,6 +166,25 @@ static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| {
    })
 });
 static WORKER_TX: OnceLock<mpsc::Sender<PendingClick>> = OnceLock::new();
+
+/// A plugin submenu's children, found again when its builder runs.
+#[derive(Clone, Copy)]
+struct PendingSubmenu {
+   parent:  u64,
+   message: u64,
+   channel: u64,
+}
+
+static SUBMENUS: LazyLock<Mutex<ClickTable<PendingSubmenu>>> = LazyLock::new(|| {
+   Mutex::new(ClickTable {
+      order: VecDeque::new(),
+      map:   HashMap::new(),
+   })
+});
+
+/// Plugin submenus' builder vtable, entering [`build_submenu`] through an
+/// `sret_callee` thunk on arm64.
+static SUBMENU_VTBL: OnceLock<RcFnVtbl> = OnceLock::new();
 
 static MENU_ACTION_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: ptr::null(),
@@ -185,16 +231,10 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
 }
 
 fn register_click(click: PendingClick) -> u64 {
-   let token = NEXT_CLICK_TOKEN.fetch_add(1, Ordering::Relaxed);
-   let mut table = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
-   while table.order.len() >= MAX_PENDING_CLICKS {
-      if let Some(old) = table.order.pop_front() {
-         table.map.remove(&old);
-      }
-   }
-   table.order.push_back(token);
-   table.map.insert(token, click);
-   token
+   CLICKS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(click)
 }
 
 unsafe extern "C" fn menu_action_callback(
@@ -285,7 +325,7 @@ fn legacy_icon(icon: &str) -> Option<u16> {
 }
 
 /// Locates and hooks `MessageContextMenu` from `DllMain`.
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &Index<'_>) {
    match icon_names(image) {
       Ok(names) => {
          let _ = ICON_NAMES.set(names);
@@ -294,7 +334,7 @@ pub fn install(image: &Image<'static>) {
    }
    if !crate::X86_CODE {
       #[cfg(target_os = "macos")]
-      arm64::install(image);
+      arm64::install(image, ix);
       return;
    }
    let menu = match desktop::message_context_menu(image) {
@@ -310,7 +350,6 @@ pub fn install(image: &Image<'static>) {
    let Some(orig_build) = (unsafe {
       crate::hook::<BuildMenuFn>(
          image,
-         |pro| pro.row,
          menu.build_fn,
          build_context_menu_detour as *const () as usize,
          "desktop context menu: hook failed",
@@ -334,6 +373,7 @@ pub fn install(image: &Image<'static>) {
          separator_tag:     Some(layout::MENU_ITEM_SEPARATOR_TAG),
          layout:            menu.layout,
          id_offset:         None,
+         submenu:           submenu(ix),
       }
    };
    let syms = MenuSymbols {
@@ -402,11 +442,17 @@ unsafe extern "C" fn build_context_menu_detour(
    let out = unsafe { orig_build(sret, input, a2, a3, s0, s1, s2, s3) };
 
    if !sret.is_null()
-      && let Some(item) = double_click::take_press(message_id)
+      && let Some(press) = double_click::take_press(message_id)
+      && std::panic::catch_unwind(|| press_item(syms, sret, &press.item, press.window, press.app))
+         .unwrap_or(false)
    {
-      let _ = std::panic::catch_unwind(|| {
-         press_item(syms, sret, &item, a3 as *mut c_void, s2 as *mut c_void);
-      });
+      double_click::pressed(message_id);
+      return out;
+   }
+   if !sret.is_null() && double_click::hidden(message_id) {
+      // SAFETY: `sret` is the builder's `Vec<MenuItem>`; see `press_item`.
+      unsafe { (*sret).len = 0 };
+      return out;
    }
 
    if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
@@ -470,8 +516,9 @@ fn append_plugin_actions(
       return;
    }
 
-   let visible: Vec<ActionMeta> = actions
-      .into_iter()
+   let visible: Vec<&ActionMeta> = actions
+      .iter()
+      .filter(|action| action.parent.is_none())
       .filter(|action| {
          if !action.has_visible {
             return true;
@@ -494,57 +541,204 @@ fn append_plugin_actions(
       // SAFETY: `vec_push` copies one `MenuItem`, which fits `sep`.
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
-   let at = &syms.layout;
 
    for action in visible {
-      let token = register_click(PendingClick {
-         action:  action.id,
-         message: message_id,
-         channel: channel_id,
-      });
-      let Some(rc_ptr) = gpui::alloc_rc_u64(token)
-         .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))
-      else {
-         continue;
+      let mut children = actions
+         .iter()
+         .filter(|child| child.parent == Some(action.id))
+         .peekable();
+      let items: Vec<RawMenuItem> = if children.peek().is_none() {
+         action_item(syms, action, message_id, channel_id)
+            .into_iter()
+            .collect()
+      } else if let Some(item) = syms
+         .submenu
+         .and_then(|submenu| submenu_item(syms, &submenu, action, message_id, channel_id))
+      {
+         vec![item]
+      } else {
+         // Without one of Discord's submenus to copy, the children go flat.
+         children
+            .filter_map(|child| action_item(syms, child, message_id, channel_id))
+            .collect()
       };
-      let label_ss = SharedString::from_str(&action.label);
-      let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
-
-      // A native `MenuItem::Action` with our `Rc<dyn Fn>` click handler, then
-      // Discord's `MenuItemProps`, id, optional icon and optional danger color
-      // (`2`), at the offsets `sigs` decoded.
-      let mut item = RawMenuItem::zeroed();
-      item.put(0, at.action_tag);
-      item.put(at.on_click_tag, 0u64);
-      item.put(at.on_click, rc_ptr);
-      item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
-      // SAFETY: `props_new` fills `props_size` bytes at `props`, inside the
-      // item; the builders take the item by value and return it through
-      // buffers that fit it.
-      unsafe {
-         (syms.props_new)(item.as_mut_ptr().add(at.props), &raw const label_ss, 0, 0);
-
-         let mut next = RawMenuItem::zeroed();
-         (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
-         let mut item = next;
-
-         if let Some(icon_id) = map_icon(action.icon.as_deref()) {
-            let mut next = RawMenuItem::zeroed();
-            (syms.with_icon)(&raw mut next, &raw mut item, icon_id);
-            item = next;
-         }
-
-         if action.danger
-            && let Some(with_color) = syms.with_color
-         {
-            let mut next = RawMenuItem::zeroed();
-            with_color(&raw mut next, &raw mut item, 2);
-            item = next;
-         }
-
-         (syms.vec_push)(vec, &raw mut item);
+      for mut item in items {
+         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+         unsafe { (syms.vec_push)(vec, &raw mut item) };
       }
    }
+}
+
+/// Fills in the props, id, icon and danger color of `item`, whose variant
+/// fields are set.
+fn finish_item(
+   syms: &MenuSymbols,
+   mut item: RawMenuItem,
+   props: usize,
+   action: &ActionMeta,
+) -> RawMenuItem {
+   let label_ss = SharedString::from_str(&action.label);
+   let id_str = gpui::intern_str(&format!("sunbird-msg-action-{}", action.id));
+   // SAFETY: `props_new` fills `props_size` bytes at `props`, inside the item;
+   // the builders take the item by value and return it through buffers that
+   // fit it.
+   unsafe {
+      (syms.props_new)(item.as_mut_ptr().add(props), &raw const label_ss, 0, 0);
+
+      let mut next = RawMenuItem::zeroed();
+      (syms.with_id)(&raw mut next, &raw mut item, id_str.as_ptr(), id_str.len());
+      let mut item = next;
+
+      // Discord's own submenu rows carry no icon, so a child without one gets
+      // none rather than the puzzle piece top-level rows fall back to.
+      let icon = match (&action.icon, action.parent) {
+         (None, Some(_)) => None,
+         (icon, _) => map_icon(icon.as_deref()),
+      };
+      if let Some(icon_id) = icon {
+         let mut next = RawMenuItem::zeroed();
+         (syms.with_icon)(&raw mut next, &raw mut item, icon_id);
+         item = next;
+      }
+
+      if action.danger
+         && let Some(with_color) = syms.with_color
+      {
+         let mut next = RawMenuItem::zeroed();
+         with_color(&raw mut next, &raw mut item, 2);
+         item = next;
+      }
+      item
+   }
+}
+
+/// A native `MenuItem::Action` with our `Rc<dyn Fn>` click handler, at the
+/// offsets `sigs` decoded.
+fn action_item(
+   syms: &MenuSymbols,
+   action: &ActionMeta,
+   message: u64,
+   channel: u64,
+) -> Option<RawMenuItem> {
+   let token = register_click(PendingClick {
+      action: action.id,
+      message,
+      channel,
+   });
+   let rc_ptr = gpui::alloc_rc_u64(token)
+      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
+   let at = &syms.layout;
+   let mut item = RawMenuItem::zeroed();
+   item.put(0, at.action_tag);
+   item.put(at.on_click_tag, 0u64);
+   item.put(at.on_click, rc_ptr);
+   item.put(at.on_click + 8, &raw const MENU_ACTION_VTBL);
+   Some(finish_item(syms, item, at.props, action))
+}
+
+/// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
+fn submenu(ix: &Index<'_>) -> Option<SubmenuLayout> {
+   let layout = menu::submenu(ix)
+      .inspect_err(|err| log::warn!("desktop context menu: {err}, submenus show inline"))
+      .ok()?;
+   let build = build_submenu as *const () as usize;
+   let Some(call) = (if crate::X86_CODE {
+      Some(build)
+   } else {
+      phoenix_hook::image::sret_callee(build)
+   }) else {
+      log::warn!("desktop context menu: no memory for the submenu thunk, submenus show inline");
+      return None;
+   };
+   let call = ptr::with_exposed_provenance::<c_void>(call);
+   SUBMENU_VTBL.get_or_init(|| {
+      RcFnVtbl {
+         drop_in_place: ptr::null(),
+         size: size_of::<u64>(),
+         align: align_of::<u64>(),
+         call_once: call,
+         call_mut: call,
+         call,
+         extra: ptr::null(),
+      }
+   });
+   Some(layout)
+}
+
+/// A native submenu whose builder lists `action`'s children when it opens.
+fn submenu_item(
+   syms: &MenuSymbols,
+   submenu: &SubmenuLayout,
+   action: &ActionMeta,
+   message: u64,
+   channel: u64,
+) -> Option<RawMenuItem> {
+   let vtbl = SUBMENU_VTBL.get()?;
+   if submenu.props_size != syms.layout.props_size {
+      return None;
+   }
+   let token = SUBMENUS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(PendingSubmenu {
+         parent: action.id,
+         message,
+         channel,
+      });
+   let rc_ptr = gpui::alloc_rc_u64(token)
+      .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
+   let mut item = RawMenuItem::zeroed();
+   item.put(0, submenu.tag);
+   item.put(submenu.builder, rc_ptr);
+   item.put(submenu.builder + 8, ptr::from_ref(vtbl));
+   item.put(submenu.kind, submenu.kind_value);
+   Some(finish_item(syms, item, submenu.props, action))
+}
+
+/// A plugin submenu's builder, `fn(&self) -> Vec<MenuItem>`, which Discord
+/// runs when the submenu opens.
+unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *mut RawMenuVec {
+   if out.is_null() {
+      return out;
+   }
+   // SAFETY: Discord passes the return slot, written before anything else.
+   unsafe {
+      out.write(RawMenuVec {
+         cap: 0,
+         ptr: ptr::without_provenance_mut(align_of::<u64>()),
+         len: 0,
+      });
+   }
+   let _ = std::panic::catch_unwind(|| {
+      let (Some(syms), false) = (MENU_SYMS.get(), data.is_null()) else {
+         return;
+      };
+      // SAFETY: `data` points to the token `alloc_rc_u64` stored.
+      let token = unsafe { ptr::read_unaligned(data) };
+      let Some(pending) = SUBMENUS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .map
+         .get(&token)
+         .copied()
+      else {
+         return;
+      };
+      let actions: Vec<ActionMeta> = ACTIONS
+         .read()
+         .map_or_else(|_| Vec::new(), |guard| guard.clone());
+      for child in actions
+         .iter()
+         .filter(|child| child.parent == Some(pending.parent))
+      {
+         if let Some(mut item) = action_item(syms, child, pending.message, pending.channel) {
+            // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
+            // by Discord's own push.
+            unsafe { (syms.vec_push)(out, &raw mut item) };
+         }
+      }
+   });
+   out
 }
 
 /// `MessageContextMenu` on macOS, arm64
@@ -570,6 +764,7 @@ mod arm64 {
       Image,
       sret_caller,
    };
+   use phoenix_sigs::index::Index;
 
    use super::{
       ACTIVE_COUNT,
@@ -603,7 +798,7 @@ mod arm64 {
       (1 << 32..1 << 63).contains(&value)
    }
 
-   pub fn install(image: &Image<'static>) {
+   pub fn install(image: &Image<'static>, ix: &Index<'_>) {
       let menu = match phoenix_sigs::macos::message_context_menu(image) {
          Ok(menu) => menu,
          Err(err) => {
@@ -625,7 +820,6 @@ mod arm64 {
       let Some(orig) = (unsafe {
          crate::hook::<BuildFn>(
             image,
-            |pro| pro.frame,
             menu.build_fn,
             detour as *const () as usize,
             "desktop context menu: hook failed",
@@ -653,6 +847,7 @@ mod arm64 {
             separator_tag:     menu.separator_tag,
             layout:            menu.layout,
             id_offset:         None,
+            submenu:           super::submenu(ix),
          }
       };
       syms.id_offset = super::inline_id_offset(&syms);
@@ -704,10 +899,18 @@ mod arm64 {
       // SAFETY: forwards every register to the original builder.
       let mut out = unsafe { orig(input, a1, a2, a3, a4, a5, a6, a7, f0, f1, f2, f3) };
       if let (Some((message, channel)), Some(syms)) = (ids, MENU_SYMS.get()) {
-         if let Some(item) = crate::double_click::take_press(message) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-               super::press_item(syms, &raw mut out, &item, a2 as *mut c_void, a5 as *mut c_void);
-            }));
+         if let Some(press) = crate::double_click::take_press(message)
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+               super::press_item(syms, &raw mut out, &press.item, press.window, press.app)
+            }))
+            .unwrap_or(false)
+         {
+            crate::double_click::pressed(message);
+            return out;
+         }
+         if crate::double_click::hidden(message) {
+            out.len = 0;
+            return out;
          }
          if active {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -737,19 +940,19 @@ fn inline_id_offset(syms: &MenuSymbols) -> Option<usize> {
 }
 
 /// Runs the click handler of the item with id `id` in the menu `vec`, with
-/// the builder's window and app. Pressing an item inside the builder leaves
-/// the menu unshown, the same as a click on it.
+/// the click's window and app, and empties the menu so it never shows.
+/// Whether it pressed.
 fn press_item(
    syms: &MenuSymbols,
    vec: *mut RawMenuVec,
    id: &str,
    window: *mut c_void,
    app: *mut c_void,
-) {
+) -> bool {
    type CallFn = unsafe extern "C" fn(*const u8, *const u8, *mut c_void, *mut c_void);
 
    let (Some(id_at), Ok(len)) = (syms.id_offset, u8::try_from(id.len())) else {
-      return;
+      return false;
    };
    let at = &syms.layout;
    // SAFETY: `vec` is the `Vec<MenuItem>` the builder just returned, items
@@ -760,7 +963,7 @@ fn press_item(
          && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
    }) else {
       log::warn!("double click: the menu has no {id:?}");
-      return;
+      return false;
    };
    let word = |offset: usize| {
       item.get(offset..offset + 8).map_or(0, |bytes| {
@@ -769,7 +972,7 @@ fn press_item(
    };
    let (rc, vtbl) = (word(at.on_click), word(at.on_click + 8) as *const RcFnVtbl);
    if word(0) as u64 != at.action_tag || word(at.on_click_tag) != 0 || rc == 0 || vtbl.is_null() {
-      return;
+      return false;
    }
    // The handler takes the app behind one more pointer than the builder gets
    // it, and no event. Passing the builder's app directly segfaults.
@@ -782,4 +985,12 @@ fn press_item(
       let call = std::mem::transmute::<*const c_void, CallFn>((*vtbl).call);
       call(value, ptr::null(), window, (&raw mut app).cast());
    }
+   // Discord already draws the menu it is building, so a press alone left it
+   // open for a moment. An empty menu draws nothing.
+   // ponytail: leaks the items (their handlers and labels), a few hundred
+   // bytes per double click; drop them through Discord's `Vec<MenuItem>` drop
+   // if that ever matters.
+   // SAFETY: `vec` is the builder's `Vec<MenuItem>`, whose items stay allocated.
+   unsafe { (*vec).len = 0 };
+   true
 }
