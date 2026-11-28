@@ -344,6 +344,21 @@ fn check(
                desktop::va_scaler_lookup(image).map(|skip| at(skip.at)),
             );
             report(
+               "stream quality vtable",
+               desktop::stream_quality_vtable(image).map(|found| {
+                  format!(
+                     "quality slot {} -> {}, budget {:?}",
+                     at(found.quality_slot),
+                     at(found.quality_fn),
+                     found.budget_slot.map(at),
+                  )
+               }),
+            );
+            report(
+               "stream quality check",
+               desktop::stream_quality_check(image).map(at),
+            );
+            report(
                "linux primary display",
                desktop::linux_primary_display(image).map(|found| {
                   format!(

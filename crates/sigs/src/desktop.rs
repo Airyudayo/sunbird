@@ -3658,6 +3658,204 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
    one("VA scaler lookup", &skips)
 }
 
+/// Vtable slots in `libdiscord_engine_adapter::rust_engine`'s connection vtable
+/// that push `DesktopVideoQuality` and video budget caps into `PhoenixMediaEngine`.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamQualityVtable {
+   pub quality_slot: usize,
+   pub quality_fn:   usize,
+   pub budget_slot:  Option<usize>,
+   pub budget_fn:    Option<usize>,
+}
+
+/// Finds `set_video_quality(&self, &DesktopVideoQuality)` and its sibling
+/// 5-u32 video budget setter in the `RustEngineConnection` vtable on Linux.
+///
+/// Both slots sit in the same vtable as `set_screen_capture_settings` (anchored
+/// by `"go live capture settings unchanged: nothing to apply"`) and call the
+/// same `PhoenixMediaEngine::apply_video_config` entrypoint.
+pub fn stream_quality_vtable(image: &Image<'_>) -> Found<StreamQualityVtable> {
+   if Abi::of(image) != Abi::SysV {
+      return Err("stream quality vtable is decoded on Linux builds only".to_owned());
+   }
+   let anchor = one(
+      "go live capture settings anchor",
+      &image.find_bytes(b"go live capture settings unchanged: nothing to apply"),
+   )?;
+   let mut capture_fns = lea_refs(image, anchor)
+      .into_iter()
+      .filter_map(|lea| image.function_bounds(lea).map(|(start, _)| start))
+      .collect::<Vec<_>>();
+   capture_fns.sort_unstable();
+   capture_fns.dedup();
+   let capture_fn = one("set_screen_capture_settings", &capture_fns)?;
+
+   let code_at = |slot: usize| image.read_usize(slot).filter(|&func| image.is_code(func));
+   // Skips the `.rela.dyn` addend `sigscan` also sees.
+   let capture_slot = one(
+      "RustEngineConnection vtable slot",
+      &image
+         .pointers_to(capture_fn)
+         .into_iter()
+         .filter(|&slot| slot >= 8 && code_at(slot - 8).is_some() && code_at(slot + 8).is_some())
+         .collect::<Vec<_>>(),
+   )?;
+
+   let mut quality_hits = Vec::new();
+   for offset in -24_isize..=48_isize {
+      let Some(slot) = capture_slot.checked_add_signed(offset * 8) else {
+         continue;
+      };
+      let Some(func) = code_at(slot) else {
+         continue;
+      };
+      let Some((lines, apply_fn)) = single_call_target(image, func) else {
+         continue;
+      };
+      let has_dims = lines
+         .iter()
+         .any(|l| l.text.contains("movq ") && l.text.contains("[rsi+4]"));
+      let has_fps = lines.iter().any(|l| l.text.contains("[rsi+0Ch]"));
+      let has_bitrates = lines.iter().any(|l| l.text.contains("[rsi+10h]"))
+         && lines.iter().any(|l| l.text.contains("[rsi+18h]"));
+      if has_dims && has_fps && has_bitrates {
+         quality_hits.push((slot, func, apply_fn));
+      }
+   }
+   let (quality_slot, quality_fn, apply_fn) = one("set_video_quality vtable slot", &quality_hits)?;
+
+   let mut budget_hits = Vec::new();
+   for offset in -24_isize..=48_isize {
+      let Some(slot) = capture_slot.checked_add_signed(offset * 8) else {
+         continue;
+      };
+      if slot == quality_slot {
+         continue;
+      }
+      let Some(func) = code_at(slot) else {
+         continue;
+      };
+      let Some((lines, callee)) = single_call_target(image, func) else {
+         continue;
+      };
+      if callee != apply_fn {
+         continue;
+      }
+      let stores_5_args = ["esi", "edx", "ecx", "r8d", "r9d"]
+         .into_iter()
+         .all(|reg| lines.iter().any(|l| l.text.starts_with("mov [rsp+") && l.text.ends_with(reg)));
+      if stores_5_args {
+         budget_hits.push((slot, func));
+      }
+   }
+   let (budget_slot, budget_fn) = if budget_hits.len() == 1 {
+      (Some(budget_hits[0].0), Some(budget_hits[0].1))
+   } else {
+      (None, None)
+   };
+
+   Ok(StreamQualityVtable {
+      quality_slot,
+      quality_fn,
+      budget_slot,
+      budget_fn,
+   })
+}
+
+fn single_call_target(image: &Image<'_>, func: usize) -> Option<(Vec<phoenix_hook::x86::Line>, usize)> {
+   let (start, end) = image.function_bounds(func)?;
+   let size = end - start;
+   if !(100..=400).contains(&size) {
+      return None;
+   }
+   let lines = phoenix_hook::x86::disasm(image.read(start, size)?, start, usize::MAX);
+   let mut calls = lines
+      .iter()
+      .filter(|line| line.text.starts_with("call "))
+      .filter_map(|line| {
+         line.target.or_else(|| {
+            // Indirect GOT/RIP-relative call: `call qword ptr [addr]`
+            let hex = line.text.split('[').nth(1)?.split(']').next()?;
+            let trimmed = hex.trim_end_matches(['h', 'H']);
+            let ptr = usize::from_str_radix(trimmed, 16).ok()?;
+            image.read_usize(ptr)
+         })
+      })
+      .collect::<Vec<_>>();
+   calls.sort_unstable();
+   calls.dedup();
+   if calls.len() != 1 {
+      return None;
+   }
+   Some((lines, calls[0]))
+}
+
+/// Finds the leaf predicate called by both `canStreamWithSettings` and
+/// `getStreamSettingsForPreset` that gates 1080p/1440p/Source/60fps Go Live
+/// presets behind Nitro/boost entitlements.
+pub fn stream_quality_check(image: &Image<'_>) -> Found<usize> {
+   if Abi::of(image) != Abi::SysV {
+      return Err("stream quality check is decoded on Linux builds only".to_owned());
+   }
+   let anchor_fn = |label: &str, needle: &[u8]| -> Found<(usize, usize)> {
+      let addr = one(label, &image.find_bytes(needle))?;
+      let mut fns = lea_refs(image, addr)
+         .into_iter()
+         .filter_map(|lea| image.function_bounds(lea))
+         .collect::<Vec<_>>();
+      fns.sort_unstable();
+      fns.dedup();
+      one(label, &fns)
+   };
+
+   let can_fn = anchor_fn("canStreamWithSettings", b"canStreamWithSettings")?;
+   let preset_fn = anchor_fn("getStreamSettingsForPreset", b"getStreamSettingsForPreset")?;
+
+   let call_targets = |(start, end): (usize, usize)| -> Vec<usize> {
+      let Some(code) = image.read(start, end - start) else {
+         return Vec::new();
+      };
+      let mut out = phoenix_hook::x86::disasm(code, start, usize::MAX)
+         .into_iter()
+         .filter(|line| line.text.starts_with("call "))
+         .filter_map(|line| {
+            let target = line.target?;
+            if line.text.contains('[') {
+               image.read_usize(target)
+            } else {
+               Some(target)
+            }
+         })
+         .collect::<Vec<_>>();
+      out.sort_unstable();
+      out.dedup();
+      out
+   };
+
+   let is_leaf = |func: usize| -> bool {
+      let Some((start, end)) = image.function_bounds(func) else {
+         return false;
+      };
+      if !(200..=2000).contains(&(end - start)) {
+         return false;
+      }
+      let Some(code) = image.read(start, end - start) else {
+         return false;
+      };
+      !phoenix_hook::x86::disasm(code, start, usize::MAX)
+         .iter()
+         .any(|line| line.text.starts_with("call "))
+   };
+
+   let can_calls = call_targets(can_fn);
+   let preset_calls = call_targets(preset_fn);
+   let shared_leaves = can_calls
+      .into_iter()
+      .filter(|func| preset_calls.binary_search(func).is_ok() && is_leaf(*func))
+      .collect::<Vec<_>>();
+   one("stream quality entitlement check", &shared_leaves)
+}
+
 /// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
 /// it in the `Platform` vtable.
 #[derive(Debug, Clone, Copy)]

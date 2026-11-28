@@ -13,8 +13,25 @@ Open **https://sunbird.tools/** and pick your platform:
 - **Android** (9+, arm64 and armv7): patches and re-signs Discord's split APKs in the browser (`com.discord` or side-by-side `com.discord.phoenix`), with optional bundled/custom plugins or a Frida gadget.
 - **iOS**: patches a decrypted Discord IPA in the browser for sideloading (AltStore, Sideloadly, etc.).
 - **Windows** (x86-64): run `SunbirdSetup.exe` from the site to install a launcher (and an access-gate-only shortcut) that injects `phoenix.dll` and updates itself on launch.
-- **Linux** (x86-64): run `curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh` to install a launcher using `LD_PRELOAD` with `libphoenix.so`.
+- **Linux** (x86-64, upstream): run `curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh` to install a launcher using `LD_PRELOAD` with `libphoenix.so`.
+- **Linux (this fork — includes Go Live 1080p/1440p/Source 60FPS unlock & PipeWire Error 1001 audio fix)**:
+  1. Download Discord Phoenix Linux x64 AppImage into `~/Applications/discord-desktop-linux-x64.AppImage`.
+  2. Run:
+     ```sh
+     curl -fsSL https://github.com/AtelierMizumi/sunbird/releases/latest/download/install-linux.sh | bash
+     ```
+  3. Open **Discord Phoenix** or **Sunbird (Discord Phoenix)** from your application launcher (works with Niri/Noctalia, KDE Plasma, GNOME). Configure toggles under **Discord → Settings → Sunbird → Plugins → `stream-unlock`**.
+  4. Optional: install `stream-unlock` manually from **Settings → Sunbird → Plugins → `+ URL`**:
+     `https://github.com/AtelierMizumi/sunbird/releases/latest/download/stream-unlock.js`
 - **macOS** (Apple silicon): run `curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh` (currently opens the access gate via an ad-hoc signed copy; full plugin runtime is in progress).
+
+## Linux Fork Enhancements
+
+This fork adds three build-independent Linux Desktop patches controllable from the bundled [`plugins/stream-unlock`](plugins/stream-unlock/src/index.ts) plugin (or via environment variables):
+
+- **Go Live Preset Unlock (`stream-unlock`)**: Unlocks `1080p`, `1440p`, `Source`, and `60 FPS` presets directly in Discord Phoenix's Go Live UI and `StreamDescriptor` metadata without spoofing global `premium_type`. Disable via `SUNBIRD_UNLOCK_STREAM=0` or the plugin toggle.
+- **Linux PipeWire Soundshare Fix (`Error: 1001`)**: Hooks `libpulse`'s `pa_context_get_sink_input_info{,_list}` via GOT to skip paused (`Corked: yes`) browser tabs and idle/dummy TTS sinks (`speech-dispatcher-dummy` / `pulse.idle.timeout`), eliminating the 30-second `pipewire-pulse` timeout loop.
+- **Custom MediaEngine Override (advanced)**: Optional vtable hook on `RustEngineConnection` (`SUNBIRD_STREAM_OVERRIDE=1920x1080@60:8000` or via plugin settings) to override resolution, FPS, and bitrate directly inside `PhoenixMediaEngine`.
 
 After installing, open Discord → Settings → **Sunbird** to toggle plugins, change their settings, install plugins from a URL or file, edit their code, and use the JS console.
 

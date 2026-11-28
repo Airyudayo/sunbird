@@ -39,7 +39,11 @@ mod restart;
 mod settings;
 mod shortcuts;
 mod sidebar;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod soundshare_fix;
 mod staff;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stream_override;
 mod theme_css;
 mod toolbar;
 
