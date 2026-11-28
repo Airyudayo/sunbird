@@ -408,8 +408,6 @@ mod linux {
    impl DesktopOs for Linux {
       fn install(image: &Image<'static>) {
          skip_va_scaler(image);
-         crate::soundshare_fix::install(image);
-         crate::stream_override::install(image);
          install_primary_display(image);
          let found = match desktop::wayland_frame(image) {
             Ok(found) => found,

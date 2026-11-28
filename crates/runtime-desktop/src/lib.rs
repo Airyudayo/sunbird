@@ -227,10 +227,16 @@ pub fn prepare() -> Result<(), Error> {
 
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
+   let t = std::time::Instant::now();
    let ix = Index::new(&image, Isa::HOST);
+   log::info!("boot timing: Index::new took {:?}", t.elapsed());
+   let t = std::time::Instant::now();
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image);
+   log::info!("boot timing: access gate took {:?}", t.elapsed());
+   let t = std::time::Instant::now();
    settings::install(&image, &ix);
+   log::info!("boot timing: settings took {:?}", t.elapsed());
    critical(
       "gpui",
       require(gpui::located(), "GPUI builders did not decode"),
@@ -280,6 +286,10 @@ pub fn prepare() -> Result<(), Error> {
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   #[cfg(target_os = "linux")]
+   feature("soundshare_fix", || soundshare_fix::install(&image));
+   #[cfg(target_os = "linux")]
+   feature("stream_override", || stream_override::install(&image));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let registry = phoenix_runtime::hook(&image);
