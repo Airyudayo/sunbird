@@ -32,7 +32,11 @@ fi
 
 DISCORD="${DISCORD_PHOENIX_BIN:-}"
 if [ -z "$DISCORD" ]; then
-  for cand in /usr/bin/discord-phoenix /opt/discord-phoenix/discord-phoenix; do
+  for cand in \
+    "$DATA/sunbird/app/usr/bin/discord-phoenix" \
+    "$HOME/.local/bin/discord-phoenix" \
+    /usr/bin/discord-phoenix \
+    /opt/discord-phoenix/discord-phoenix; do
     if [ -x "$cand" ]; then
       DISCORD="$cand"
       break
@@ -41,7 +45,9 @@ if [ -z "$DISCORD" ]; then
 fi
 if [ -z "$DISCORD" ]; then
   DISCORD="$(ls -t "$HOME"/Applications/*[Dd]iscord*.AppImage \
+    "$HOME"/Applications/*[Pp]hoenix*.AppImage \
     "$HOME"/Downloads/*[Dd]iscord*.AppImage \
+    "$HOME"/Downloads/*[Pp]hoenix*.AppImage \
     "$HOME"/Desktop/*[Dd]iscord*.AppImage \
     "$PWD"/*[Dd]iscord*.AppImage 2>/dev/null | head -n 1 || true)"
 fi
