@@ -3,7 +3,7 @@
 pkgname=sunbird-phoenix-bin
 pkgver=0.2.0.linux.1
 _tag="v0.2.0-linux.1"
-pkgrel=2
+pkgrel=3
 pkgdesc="Sunbird loader, Go Live 1080p/1440p/Source 60FPS unlock & PipeWire audio fix for Discord Phoenix"
 arch=('x86_64')
 url="https://github.com/AtelierMizumi/sunbird"
@@ -31,7 +31,7 @@ sha256sums=(
   'af04c5cbf01c91d2433b553b2a4a66beb4049c960bdf00eebc8f6337892be7db'
   'fb14dc0ca729d79cd80185d781fb6d67dd6ef8318eb74a5cbf2d2136d3399e5b'
   '8103b9db7934277f1398c25140c6da8aaddc0f70b320ada5c322bf51b5dac308'
-  '74e3c112623f02f1c6bc8eafe6dbdb78b7b713867695bc3ae6d346f7cb884e7d'
+  '6dce7bfd87fd478fd76db9c83e4c19f90de32d59175129c8a961c3b3760b96ae'
   'cacfd3e19a09fddec7b0dedd535054d1a54091216a195126b0d9ac8071b88498'
 )
 

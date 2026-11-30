@@ -44,12 +44,17 @@ if [ -z "$DISCORD" ]; then
   done
 fi
 if [ -z "$DISCORD" ]; then
-  DISCORD="$(ls -t "$HOME"/Applications/*[Dd]iscord*.AppImage \
+  DISCORD="$(ls -t \
+    "$HOME"/Applications/*[Dd]iscord*.AppImage \
     "$HOME"/Applications/*[Pp]hoenix*.AppImage \
+    "$HOME"/Applications/*[Ss]unbird*.AppImage \
     "$HOME"/Downloads/*[Dd]iscord*.AppImage \
     "$HOME"/Downloads/*[Pp]hoenix*.AppImage \
+    "$HOME"/Downloads/*[Ss]unbird*.AppImage \
     "$HOME"/Desktop/*[Dd]iscord*.AppImage \
-    "$PWD"/*[Dd]iscord*.AppImage 2>/dev/null | head -n 1 || true)"
+    "$HOME"/Desktop/*[Ss]unbird*.AppImage \
+    "$PWD"/*[Dd]iscord*.AppImage \
+    "$PWD"/*[Ss]unbird*.AppImage 2>/dev/null | head -n 1 || true)"
 fi
 
 if [ -z "$DISCORD" ] || [ ! -e "$DISCORD" ]; then

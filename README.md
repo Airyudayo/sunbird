@@ -167,9 +167,14 @@ exec "$here/usr/bin/discord-phoenix" "$@"
 EOF
 chmod +x "$WORK/squashfs-root/AppRun"
 
+mkdir -p "$HOME/Applications"
 mksquashfs "$WORK/squashfs-root" "$WORK/sunbird.sqfs" -root-owned -noappend -comp zstd
-cat "$WORK/runtime" "$WORK/sunbird.sqfs" > "$HOME/Applications/Discord-Phoenix-Sunbird-x86_64.AppImage"
-chmod +x "$HOME/Applications/Discord-Phoenix-Sunbird-x86_64.AppImage"
+OUT="$HOME/Applications/Discord-Phoenix-Sunbird-x86_64.AppImage"
+cat "$WORK/runtime" "$WORK/sunbird.sqfs" > "$OUT"
+chmod +x "$OUT"
+# Keep the canonical filename symlinked if needed so sunbird / sunbird-phoenix always finds it
+ln -sf "$OUT" "$HOME/Applications/discord-phoenix-sunbird.AppImage"
+[ -e "$HOME/Applications/discord-desktop-linux-x64.AppImage" ] || ln -sf "$OUT" "$HOME/Applications/discord-desktop-linux-x64.AppImage"
 rm -rf "$WORK"
 ```
 

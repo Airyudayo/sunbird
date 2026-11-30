@@ -25,9 +25,15 @@ DISCORD="${1:-}"
 if [ -z "$DISCORD" ]; then
   DISCORD="$(command -v discord-phoenix 2>/dev/null || true)"
 fi
+if [ -z "$DISCORD" ] && [ -x "$HOME_DIR/app/usr/bin/discord-phoenix" ]; then
+  DISCORD="$HOME_DIR/app/usr/bin/discord-phoenix"
+fi
 if [ -z "$DISCORD" ]; then
-  DISCORD="$(ls -t "$PWD"/*[Dd]iscord*.AppImage "$HOME"/Applications/*[Dd]iscord*.AppImage \
-    "$HOME"/Downloads/*[Dd]iscord*.AppImage "$HOME"/Desktop/*[Dd]iscord*.AppImage \
+  DISCORD="$(ls -t \
+    "$PWD"/*[Dd]iscord*.AppImage "$PWD"/*[Pp]hoenix*.AppImage "$PWD"/*[Ss]unbird*.AppImage \
+    "$HOME"/Applications/*[Dd]iscord*.AppImage "$HOME"/Applications/*[Pp]hoenix*.AppImage "$HOME"/Applications/*[Ss]unbird*.AppImage \
+    "$HOME"/Downloads/*[Dd]iscord*.AppImage "$HOME"/Downloads/*[Pp]hoenix*.AppImage "$HOME"/Downloads/*[Ss]unbird*.AppImage \
+    "$HOME"/Desktop/*[Dd]iscord*.AppImage "$HOME"/Desktop/*[Ss]unbird*.AppImage \
     2>/dev/null | head -n 1 || true)"
 fi
 if [ -z "$DISCORD" ] || [ ! -f "$DISCORD" ]; then
