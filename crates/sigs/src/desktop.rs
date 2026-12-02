@@ -3090,6 +3090,26 @@ pub fn stream_quality_check(image: &Image<'_>) -> Found<usize> {
    one("stream quality entitlement check", &shared_leaves)
 }
 
+/// Finds `probe_hardware_ladder` (`hardware ladder probe: open failed`), which
+/// retries hardware encoders in the background after software fallback.
+pub fn hardware_ladder_probe(image: &Image<'_>) -> Found<usize> {
+   if Abi::of(image) != Abi::SysV {
+      return Err("hardware ladder probe is decoded on Linux builds only".to_owned());
+   }
+   let addr = one(
+      "hardware ladder probe: open failed",
+      &image.find_bytes(b"hardware ladder probe: open failed"),
+   )?;
+   let mut fns = lea_refs(image, addr)
+      .into_iter()
+      .filter_map(|lea| image.function_bounds(lea))
+      .map(|(start, _)| start)
+      .collect::<Vec<_>>();
+   fns.sort_unstable();
+   fns.dedup();
+   one("hardware ladder probe", &fns)
+}
+
 /// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
 /// it in the `Platform` vtable.
 #[derive(Debug, Clone, Copy)]
