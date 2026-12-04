@@ -351,6 +351,10 @@ fn check(
                "va scaler lookup",
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
             );
+            report(
+               "hardware ladder probe",
+               locate::stream_engine::hardware_ladder_probe(ix).map(|found| format!("{found:?}")),
+            );
          }
          let gpui = locate::gpui::gpui(ix);
          let layouts = gpui

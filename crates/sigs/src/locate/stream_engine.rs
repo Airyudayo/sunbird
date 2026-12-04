@@ -139,3 +139,54 @@ fn single_call_target(image: &Image<'_>, func: usize) -> Option<(Vec<phoenix_hoo
    }
    Some((lines, calls[0]))
 }
+
+/// Finds the `test reg, reg; je <cleanup>` guard in `probe_hardware_ladder`.
+///
+/// Turns `test` (`0x85`) into `xor` (`0x31`) so the probe jumps to its
+/// original candidate-drop and `None` return path.
+pub fn hardware_ladder_probe(ix: &Index<'_>) -> Found<crate::locate::CodePatch> {
+   let image = ix.image;
+   if image.format != Format::Elf
+      || !matches!(ix.isa, Isa::X86_64 { win64: false })
+      || Abi::of(image) != Abi::SysV
+   {
+      return Err("hardware ladder probe is decoded on Linux builds only".to_owned());
+   }
+   let func = ix
+      .literal(b"hardware ladder probe: open failed")
+      .one("hardware ladder probe")?;
+   let (start, end) = (func.start, func.end);
+   let code = image
+      .read(start, (end - start).min(512))
+      .ok_or_else(|| format!("unreadable hardware ladder probe @ {start:#x}"))?;
+   let lines = phoenix_hook::x86::disasm(code, start, 80);
+   let midpoint = start + (end - start) / 2;
+   let mut sites = Vec::new();
+   for pair in lines.windows(2) {
+      let [test_line, je_line] = pair else {
+         continue;
+      };
+      if !test_line.text.starts_with("test ") || !je_line.text.starts_with("je ") {
+         continue;
+      }
+      let Some(target) = je_line.target else {
+         continue;
+      };
+      if !(midpoint..end).contains(&target) {
+         continue;
+      }
+      let Some(bytes) = image.read(test_line.addr, 3) else {
+         continue;
+      };
+      if matches!(bytes[0], 0x48 | 0x49 | 0x4C | 0x4D) && bytes[1] == 0x85 {
+         sites.push(test_line.addr + 1);
+      }
+   }
+   let site = one("hardware ladder probe guard", &sites)?;
+   Ok(crate::locate::CodePatch {
+      site,
+      len: 1,
+      shipped: [0x85, 0, 0, 0],
+      patched: [0x31, 0, 0, 0],
+   })
+}

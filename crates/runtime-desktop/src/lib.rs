@@ -67,6 +67,8 @@ mod stream;
 mod stream_override;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod soundshare_fix;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vaapi_fix;
 mod toolbar;
 mod user_panel;
 mod views;
@@ -404,6 +406,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    {
       feature("soundshare_fix", || soundshare_fix::install(&image));
       feature("stream_override", || stream_override::install(&image, &ix));
+      feature("vaapi_fix", || vaapi_fix::install(&image, &ix));
    }
    #[cfg(target_os = "linux")]
    feature("wheel", || wheel::install(&image, &ix));
