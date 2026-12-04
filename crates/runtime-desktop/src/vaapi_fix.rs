@@ -4,6 +4,10 @@
 //! `cros_codecs` stateless H.264 encode with `invalid parameter` and causes
 //! Go Live to abort with `No video encoder available` after ~1-2 minutes).
 //!
+//! Patches the `test reg, reg; je <cleanup>` guard inside
+//! `probe_hardware_ladder` to `xor reg, reg`, preserving the original
+//! candidate-drop and reference-release epilogue before returning `None`.
+//!
 //! Enabled automatically when `LIBVA_DRIVER_NAME=i965` or when
 //! `SUNBIRD_DISABLE_HW_LADDER=1`.
 
@@ -13,14 +17,6 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::desktop;
 
 const ENV_VAR: &str = "SUNBIRD_DISABLE_HW_LADDER";
-
-/// `SysV` x86-64 sret `None` (`[rdi] = 0xFF; [rdi + 8] = 0; rax = rdi; ret`).
-const RETURN_NONE: &[u8] = &[
-   0xC6, 0x07, 0xFF, // mov byte ptr [rdi], 0xff
-   0x48, 0xC7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rdi + 8], 0
-   0x48, 0x89, 0xF8, // mov rax, rdi
-   0xC3, // ret
-];
 
 fn should_enable() -> bool {
    if let Ok(raw) = env::var(ENV_VAR) {
@@ -47,19 +43,22 @@ pub fn install(image: &Image<'static>) {
    if !should_enable() {
       return;
    }
-   let func = match desktop::hardware_ladder_probe(image) {
-      Ok(func) => func,
+   let patch = match desktop::hardware_ladder_probe(image) {
+      Ok(patch) => patch,
       Err(err) => {
          log::warn!("vaapi_fix: {err}");
          return;
       },
    };
-   // SAFETY: `func` is `probe_hardware_ladder(out: *mut ProbeResult, ...)`
-   // located by `sigs::desktop::hardware_ladder_probe`; patched during startup
+   // SAFETY: `patch.site` is the 1-byte `test` opcode (`0x85` -> `0x31` `xor`)
+   // in `probe_hardware_ladder`'s `test reg, reg; je <cleanup>` guard, located
+   // by `sigs::desktop::hardware_ladder_probe` and patched during startup
    // before Discord's media threads spawn.
-   match unsafe { image.write_code(func, RETURN_NONE) } {
-      Ok(()) => log::info!("vaapi_fix: disabled background hardware ladder probe @ {func:#x}"),
-      Err(err) => log::warn!("vaapi_fix: failed to patch {func:#x}: {err}"),
+   match unsafe { image.write_code(patch.site, &patch.patched[..patch.len]) } {
+      Ok(()) => log::info!(
+         "vaapi_fix: disabled background hardware ladder probe @ {:#x}",
+         patch.site
+      ),
+      Err(err) => log::warn!("vaapi_fix: failed to patch {:#x}: {err}", patch.site),
    }
 }
-

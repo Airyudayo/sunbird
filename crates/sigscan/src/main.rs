@@ -379,7 +379,7 @@ fn check(
             );
             report(
                "hardware ladder probe",
-               desktop::hardware_ladder_probe(image).map(at),
+               desktop::hardware_ladder_probe(image).map(|found| format!("{found:?}")),
             );
             report(
                "linux primary display",
