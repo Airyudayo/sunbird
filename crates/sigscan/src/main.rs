@@ -344,6 +344,10 @@ fn check(
          report("notification gate", locate::notification_gate(ix).map(at));
          if abi == x86::Abi::SysV && !macho {
             report(
+               "stream engine",
+               locate::stream_engine::stream_quality_vtable(ix).map(|found| format!("{found:?}")),
+            );
+            report(
                "va scaler lookup",
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
             );

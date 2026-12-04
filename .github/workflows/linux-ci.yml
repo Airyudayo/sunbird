@@ -1,0 +1,84 @@
+name: Linux CI & Upstream Sync Check
+
+on:
+  push:
+    branches:
+      - linux-patches
+      - main
+  pull_request:
+    branches:
+      - linux-patches
+      - main
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-build-and-test:
+    name: Clippy, Unit Tests & Loader Build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Run Clippy
+        run: cargo clippy --locked --no-deps -p phoenix-sigs -p phoenix-runtime-desktop -p phoenix-runtime -p phoenix-ui-desktop -p phoenix-loader -p sigscan -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-sigs
+
+      - name: Build release libphoenix.so
+        run: cargo build --locked --release -p phoenix-loader
+
+  plugins-and-packaging:
+    name: Plugin Bundle & Arch PKGBUILD Lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Bundle TypeScript plugins
+        run: |
+          npm install --no-save --no-package-lock esbuild@0.25.12
+          mkdir -p /tmp/sunbird-plugins
+          ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts --out /tmp/sunbird-plugins
+          test -s /tmp/sunbird-plugins/stream-unlock.js
+
+      - name: Validate shell scripts & PKGBUILD syntax
+        run: |
+          bash -n scripts/install-linux.sh
+          bash -n scripts/sunbird-stats.sh
+          bash -n packaging/arch/sunbird-phoenix
+          bash -n packaging/arch/sunbird-phoenix-bin.install
+          bash -n packaging/arch/PKGBUILD
+
+  upstream-sync-check:
+    name: Check Upstream (sunbird-tools/sunbird)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare against upstream/main
+        run: |
+          git remote add upstream https://github.com/sunbird-tools/sunbird.git || true
+          git fetch upstream main --quiet
+          AHEAD_MAIN=$(git rev-list --count origin/main..upstream/main 2>/dev/null || echo "N/A")
+          AHEAD_PATCH=$(git rev-list --count HEAD..upstream/main)
+          echo "### Upstream Sync Status" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`upstream/main\` commits ahead of \`origin/main\`: **${AHEAD_MAIN}**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`upstream/main\` commits ahead of current branch: **${AHEAD_PATCH}**" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$AHEAD_PATCH" -gt 0 ]; then
+            echo "::notice::upstream/main has ${AHEAD_PATCH} new commit(s). Consider merging upstream/main."
+            git log --oneline -n 15 HEAD..upstream/main >> "$GITHUB_STEP_SUMMARY"
+          fi

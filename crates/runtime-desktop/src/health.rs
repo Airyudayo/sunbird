@@ -85,14 +85,31 @@ pub fn record(name: &'static str, kind: Kind, outcome: Result<(), String>) {
    health().record(name, kind, outcome);
 }
 
+/// Whether `name` is listed in `SUNBIRD_SKIP_FEATURES` (comma separated), which
+/// trades cosmetic patches for a faster start: every installer scans the
+/// whole 460 MB image before Discord's first frame.
+fn skipped(name: &str) -> bool {
+   std::env::var("SUNBIRD_SKIP_FEATURES")
+      .is_ok_and(|list| list.split(',').any(|item| item.trim() == name))
+}
+
 /// Runs a feature patch's installer and records it as failed when it logged
 /// a warning or error.
 // ponytail: counts this thread's warnings, so an installer that warns about a
 // harmless fallback reads as failed and one that fails silently reads as ok.
 // Have installers return their outcome when that matters.
 pub fn feature(name: &'static str, install: impl FnOnce()) {
+   if skipped(name) {
+      log::info!("boot timing: {name} skipped (SUNBIRD_SKIP_FEATURES)");
+      return;
+   }
    let before = phoenix_runtime::console::problems();
+   let started = std::time::Instant::now();
    install();
+   let took = started.elapsed();
+   if took.as_millis() >= 100 {
+      log::info!("boot timing: {name} took {took:?}");
+   }
    let logged = phoenix_runtime::console::problems().wrapping_sub(before);
    let outcome = if logged == 0 {
       Ok(())

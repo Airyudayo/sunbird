@@ -2329,6 +2329,28 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+   {
+      ui.set(
+         "setStreamUnlock",
+         Function::new(ctx.clone(), |enabled: bool| {
+            crate::stream_override::set_preset_unlock(enabled)
+         })?,
+      )?;
+      ui.set(
+         "setStreamOverride",
+         Function::new(ctx.clone(), |spec: Option<String>| {
+            crate::stream_override::set_engine_override(spec.as_deref())
+         })?,
+      )?;
+      ui.set(
+         "setSoundshareFix",
+         Function::new(ctx.clone(), |enabled: bool| {
+            crate::soundshare_fix::set_enabled(enabled)
+         })?,
+      )?;
+   }
+
    let idle_owner = plugin.to_owned();
    ui.set(
       "disableCallIdle",

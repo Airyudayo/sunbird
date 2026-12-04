@@ -1,0 +1,44 @@
+# Maintainer: AtelierMizumi <https://github.com/AtelierMizumi/sunbird>
+
+pkgname=sunbird-phoenix-bin
+pkgver=0.2.0.linux.1
+_tag="v0.2.0-linux.1"
+pkgrel=3
+pkgdesc="Sunbird loader, Go Live 1080p/1440p/Source 60FPS unlock & PipeWire audio fix for Discord Phoenix"
+arch=('x86_64')
+url="https://github.com/AtelierMizumi/sunbird"
+license=('EUPL-1.2')
+depends=('glibc' 'libpulse' 'bash' 'desktop-file-utils')
+optdepends=(
+  'jq: pretty JSON output in sunbird-stats'
+  'fuse2: required if running Discord Phoenix as an AppImage'
+  'discord-phoenix: native Discord Phoenix client'
+)
+provides=('sunbird-phoenix')
+conflicts=('sunbird-phoenix')
+install=sunbird-phoenix-bin.install
+options=('!strip')
+
+source=(
+  "libphoenix-linux-x86_64-${pkgver}.so::${url}/releases/download/${_tag}/libphoenix-linux-x86_64.so"
+  "stream-unlock-${pkgver}.js::${url}/releases/download/${_tag}/stream-unlock.js"
+  "sunbird-stats-${pkgver}::${url}/releases/download/${_tag}/sunbird-stats"
+  "sunbird-phoenix"
+  "sunbird-phoenix.desktop"
+)
+
+sha256sums=(
+  'af04c5cbf01c91d2433b553b2a4a66beb4049c960bdf00eebc8f6337892be7db'
+  'fb14dc0ca729d79cd80185d781fb6d67dd6ef8318eb74a5cbf2d2136d3399e5b'
+  '8103b9db7934277f1398c25140c6da8aaddc0f70b320ada5c322bf51b5dac308'
+  '6dce7bfd87fd478fd76db9c83e4c19f90de32d59175129c8a961c3b3760b96ae'
+  'cacfd3e19a09fddec7b0dedd535054d1a54091216a195126b0d9ac8071b88498'
+)
+
+package() {
+  install -Dm755 "${srcdir}/libphoenix-linux-x86_64-${pkgver}.so" "${pkgdir}/usr/lib/sunbird/libphoenix.so"
+  install -Dm644 "${srcdir}/stream-unlock-${pkgver}.js" "${pkgdir}/usr/share/sunbird/plugins/stream-unlock.js"
+  install -Dm755 "${srcdir}/sunbird-stats-${pkgver}" "${pkgdir}/usr/bin/sunbird-stats"
+  install -Dm755 "${srcdir}/sunbird-phoenix" "${pkgdir}/usr/bin/sunbird-phoenix"
+  install -Dm644 "${srcdir}/sunbird-phoenix.desktop" "${pkgdir}/usr/share/applications/sunbird-phoenix.desktop"
+}

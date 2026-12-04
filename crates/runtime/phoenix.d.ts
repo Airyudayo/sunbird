@@ -1653,6 +1653,12 @@ declare namespace Phoenix {
     /// requests (the DM list's Message Requests row and their share of the Home button's count)
     /// until the returned function runs. The requests themselves stay listed. Desktop only.
     hideCount?(count: "friendRequests" | "messageRequests"): Remover;
+    /// Unlocks 1080p/1440p/Source/60fps Go Live presets on Linux Desktop Phoenix.
+    setStreamUnlock?(enabled: boolean): boolean;
+    /// Forces a custom `PhoenixMediaEngine` stream spec (e.g. `"1920x1080@60:8000"`) or clears it with `null`.
+    setStreamOverride?(spec: string | null): boolean;
+    /// Enables or disables the Linux `pipewire-pulse` soundshare timeout fix (Error 1001).
+    setSoundshareFix?(enabled: boolean): boolean;
     /// Turns off Desktop Phoenix's solo DM call disconnect after 3 minutes (`"dmCall"`) or the
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
     /// only.

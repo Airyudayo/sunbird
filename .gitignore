@@ -46,6 +46,15 @@
 !docs/
 !docs/phoenix-*.json
 !docs/phoenix-*.md
+!docs/VIBE-CODE-PROMPT.md
+
+!packaging/
+!packaging/arch/
+!packaging/arch/PKGBUILD
+!packaging/arch/.SRCINFO
+!packaging/arch/sunbird-phoenix
+!packaging/arch/sunbird-phoenix.desktop
+!packaging/arch/sunbird-phoenix-bin.install
 
 !wit/
 !wit/*.wit

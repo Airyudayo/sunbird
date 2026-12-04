@@ -32,6 +32,185 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
+- **Linux / CachyOS / Arch-based x86-64 (Recommended — Build latest `linux-patches` from source: integrated with upstream 0.6.7, Unauthorized Access-Gate Bypass, Go Live 1080p/1440p/Source 60FPS unlock, PipeWire Soundshare Error 1001 fix & Fast Boot):**
+
+  > **Prerequisite:** You must provide your own Discord Phoenix Linux x64 AppImage (`discord-desktop-linux-x64.AppImage`) placed at `~/Applications/discord-desktop-linux-x64.AppImage`.
+
+  1. Install build & runtime dependencies (CachyOS / Arch Linux):
+     ```bash
+     sudo pacman -S --needed base-devel git rustup fuse2 libpulse desktop-file-utils jq
+     rustup default stable
+     # Optional (hybrid Intel Iris Xe + NVIDIA laptops to prevent NV_ERR_NO_MEMORY camera freeze):
+     sudo pacman -S --needed bubblewrap intel-media-driver libva-utils
+     ```
+  2. Extract the AppImage onto NVMe (recommended on CachyOS/ZRAM to eliminate AppImage FUSE stalls and `fuse_get_req` UI freezes):
+     ```bash
+     chmod +x ~/Applications/discord-desktop-linux-x64.AppImage
+     mkdir -p ~/.local/share/sunbird && cd ~/.local/share/sunbird
+     ~/Applications/discord-desktop-linux-x64.AppImage --appimage-extract
+     rm -rf app && mv squashfs-root app
+     ```
+  3. Build `libphoenix.so` from `linux-patches` and install the `stream-unlock` plugin:
+     ```bash
+     git clone -b linux-patches https://github.com/AtelierMizumi/sunbird.git ~/Projects/sunbird
+     cd ~/Projects/sunbird
+     cargo build --release --locked -p phoenix-loader
+
+     mkdir -p ~/.local/share/sunbird ~/.local/share/discord-phoenix/sunbird/plugins
+     cp -f target/release/libphoenix.so ~/.local/share/sunbird/libphoenix.so
+     curl -fsSL -o ~/.local/share/discord-phoenix/sunbird/plugins/stream-unlock.js \
+       https://github.com/AtelierMizumi/sunbird/releases/latest/download/stream-unlock.js
+     ```
+  4. Create the launcher wrapper `~/.local/share/sunbird/sunbird`:
+     ```bash
+     cat > ~/.local/share/sunbird/sunbird <<'EOF'
+     #!/usr/bin/env bash
+     set -euo pipefail
+     DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+     LIB="$DATA/sunbird/libphoenix.so"
+     BIN="$DATA/sunbird/app/usr/bin/discord-phoenix"
+
+     # Restart any uninjected discord-phoenix instance so the access-gate bypass applies
+     for p in /proc/[0-9]*; do
+       if [ "$(cat "$p/comm" 2>/dev/null || true)" = "discord-phoenix" ] \
+          && ! grep -q libphoenix "$p/maps" 2>/dev/null; then
+         kill "${p#/proc/}" 2>/dev/null || true
+       fi
+     done
+     sleep 0.3
+
+     # Fast boot (~10s instead of ~19s) while keeping os_redraw, soundshare_fix & stream_override active
+     if [ "${SUNBIRD_FAST_BOOT:-1}" = 1 ] && [ -z "${SUNBIRD_SKIP_FEATURES:-}" ]; then
+       export SUNBIRD_SKIP_FEATURES="spotify,badges,counts,icons,toolbar,mana_theme,gpui_theme,gpui_font,call_idle_dm,call_idle_afk,double_click,composer_buttons,members,sidebar,context_menu,client_commands"
+     fi
+
+     export LD_PRELOAD="$LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+     exec "$BIN" "$@"
+     EOF
+     chmod +x ~/.local/share/sunbird/sunbird
+     ```
+  5. Create & lock `~/.local/share/applications/com.discord.libdiscord.desktop` (`chmod 444` prevents Discord Phoenix from overwriting `Exec=` and breaking the Unauthorized bypass):
+     ```bash
+     mkdir -p ~/.local/share/applications
+     chmod 644 ~/.local/share/applications/com.discord.libdiscord.desktop 2>/dev/null || true
+     cat > ~/.local/share/applications/com.discord.libdiscord.desktop <<EOF
+     [Desktop Entry]
+     Type=Application
+     Name=Discord Phoenix
+     GenericName=Internet Messenger
+     Comment=Discord Phoenix with Sunbird
+     Exec=$HOME/.local/share/sunbird/sunbird %u
+     TryExec=$HOME/.local/share/sunbird/sunbird
+     Icon=com.discord.libdiscord
+     StartupWMClass=com.discord.libdiscord
+     Categories=Network;InstantMessaging;
+     StartupNotify=true
+     Terminal=false
+     EOF
+     chmod 444 ~/.local/share/applications/com.discord.libdiscord.desktop
+     update-desktop-database ~/.local/share/applications
+     ```
+
+- **Linux (CachyOS / Arch — `PKGBUILD` prebuilt `v0.2.0-linux.1`):**
+  > Make sure `~/Applications/discord-desktop-linux-x64.AppImage` (or extracted `~/.local/share/sunbird/app/usr/bin/discord-phoenix`) already exists before running `sunbird-phoenix`.
+  ```bash
+  git clone --depth 1 https://github.com/AtelierMizumi/sunbird.git
+  cd sunbird/packaging/arch
+  makepkg -si
+  # Lock the .desktop entry once so Niri/KDE/GNOME don't bypass LD_PRELOAD:
+  sunbird-phoenix --lock-desktop
+  ```
+
+- **Linux (Generic x86-64 — one-line installer using prebuilt release):**
+  1. Place Discord Phoenix AppImage at `~/Applications/discord-desktop-linux-x64.AppImage` and run `chmod +x ~/Applications/discord-desktop-linux-x64.AppImage`.
+  2. Run:
+     ```bash
+     curl -fsSL https://github.com/AtelierMizumi/sunbird/releases/latest/download/install-linux.sh | bash -s -- ~/Applications/discord-desktop-linux-x64.AppImage
+     ```
+  3. Open **Discord Phoenix** from your application launcher (works with Niri/Noctalia, KDE Plasma, GNOME). Configure toggles under **Discord → Settings → Sunbird → Plugins → `stream-unlock`**.
+  4. Optional: install `stream-unlock` manually from **Settings → Sunbird → Plugins → `+ URL`**:
+     `https://github.com/AtelierMizumi/sunbird/releases/latest/download/stream-unlock.js`
+
+<details>
+<summary>Pack a standalone self-bypassing AppImage (for copying to another Linux/CachyOS PC)</summary>
+
+Repackages your AppImage with `libphoenix.so` and `stream-unlock.js` embedded inside `AppRun` so moving the single `.AppImage` file to another machine keeps `LD_PRELOAD` + Unauthorized bypass active automatically:
+
+```bash
+sudo pacman -S --needed squashfs-tools
+WORK=$(mktemp -d /tmp/sunbird-appimage.XXXXXX)
+SRC="$HOME/Applications/discord-desktop-linux-x64.AppImage"
+OFFSET=$("$SRC" --appimage-offset)
+
+head -c "$OFFSET" "$SRC" > "$WORK/runtime"
+(cd "$WORK" && "$SRC" --appimage-extract >/dev/null)
+
+install -Dm755 "$HOME/.local/share/sunbird/libphoenix.so" "$WORK/squashfs-root/usr/lib/libphoenix.so"
+install -Dm644 "$HOME/.local/share/discord-phoenix/sunbird/plugins/stream-unlock.js" \
+  "$WORK/squashfs-root/usr/share/sunbird/plugins/stream-unlock.js"
+
+cat > "$WORK/squashfs-root/AppRun" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+PLUGIN_DIR="${LIBDISCORD_DATA_DIR:-$DATA/discord-phoenix}/sunbird/plugins"
+if [ ! -f "$PLUGIN_DIR/stream-unlock.js" ] && [ -f "$here/usr/share/sunbird/plugins/stream-unlock.js" ]; then
+  mkdir -p "$PLUGIN_DIR"
+  cp -f "$here/usr/share/sunbird/plugins/stream-unlock.js" "$PLUGIN_DIR/stream-unlock.js"
+fi
+if [ "${SUNBIRD_FAST_BOOT:-1}" = 1 ] && [ -z "${SUNBIRD_SKIP_FEATURES:-}" ]; then
+  export SUNBIRD_SKIP_FEATURES="spotify,badges,counts,icons,toolbar,mana_theme,gpui_theme,gpui_font,call_idle_dm,call_idle_afk,double_click,composer_buttons,members,sidebar,context_menu,client_commands"
+fi
+export LD_PRELOAD="$here/usr/lib/libphoenix.so${LD_PRELOAD:+:$LD_PRELOAD}"
+exec "$here/usr/bin/discord-phoenix" "$@"
+EOF
+chmod +x "$WORK/squashfs-root/AppRun"
+
+mkdir -p "$HOME/Applications"
+mksquashfs "$WORK/squashfs-root" "$WORK/sunbird.sqfs" -root-owned -noappend -comp zstd
+OUT="$HOME/Applications/Discord-Phoenix-Sunbird-x86_64.AppImage"
+cat "$WORK/runtime" "$WORK/sunbird.sqfs" > "$OUT"
+chmod +x "$OUT"
+# Keep the canonical filename symlinked if needed so sunbird / sunbird-phoenix always finds it
+ln -sf "$OUT" "$HOME/Applications/discord-phoenix-sunbird.AppImage"
+[ -e "$HOME/Applications/discord-desktop-linux-x64.AppImage" ] || ln -sf "$OUT" "$HOME/Applications/discord-desktop-linux-x64.AppImage"
+rm -rf "$WORK"
+```
+
+</details>
+
+<details>
+<summary>Troubleshooting: "This app isn't available for your account" (Unauthorized Bypass) & Desktop Location</summary>
+
+1. **Why it happens**: Launching Discord Phoenix without `LD_PRELOAD=.../libphoenix.so` leaves its internal `access_gate` locked. The AppImage also overwrites `~/.local/share/applications/com.discord.libdiscord.desktop` if writable.
+2. **Verify `libphoenix.so` is injected**:
+   ```bash
+   grep -q libphoenix /proc/$(pgrep -x discord-phoenix | head -1)/maps && echo "Bypass ACTIVE"
+   ```
+3. **Edit/re-lock the `.desktop` file** (located at `~/.local/share/applications/com.discord.libdiscord.desktop`, locked as `chmod 444`):
+   ```bash
+   chmod 644 ~/.local/share/applications/com.discord.libdiscord.desktop
+   # edit Exec=/home/<user>/.local/share/sunbird/sunbird %u (or /usr/bin/sunbird-phoenix %u)
+   chmod 444 ~/.local/share/applications/com.discord.libdiscord.desktop
+   update-desktop-database ~/.local/share/applications
+   ```
+4. **Gate-only fallback** (if a Discord update breaks UI/plugin hooks and you only want to bypass the unauthorized screen):
+   ```bash
+   pkill -x discord-phoenix || true
+   SUNBIRD_GATE_ONLY=1 LD_PRELOAD=~/.local/share/sunbird/libphoenix.so ~/.local/share/sunbird/app/usr/bin/discord-phoenix
+   ```
+
+</details>
+
+## Linux Fork Enhancements
+
+This fork adds Linux Desktop patches controllable from the bundled [`plugins/stream-unlock`](plugins/stream-unlock/src/index.ts) plugin (or via environment variables):
+
+- **Go Live Preset Unlock (`stream-unlock`, using the upstream stream hooks)**: Unlocks `1080p`, `1440p`, `Source`, and `60 FPS` presets directly in Discord Phoenix's Go Live UI and `StreamDescriptor` metadata without spoofing global `premium_type`. Disable via `SUNBIRD_UNLOCK_STREAM=0` or the plugin toggle.
+- **Linux PipeWire Soundshare Fix (`Error: 1001`)**: Hooks `libpulse`'s `pa_context_get_sink_input_info{,_list}` via GOT to skip paused (`Corked: yes`) browser tabs and idle/dummy TTS sinks (`speech-dispatcher-dummy` / `pulse.idle.timeout`), eliminating the 30-second `pipewire-pulse` timeout loop.
+- **Custom MediaEngine Override (advanced)**: Optional vtable hook on `RustEngineConnection` (`SUNBIRD_STREAM_OVERRIDE=1920x1080@60:8000` or via plugin settings) to override resolution, FPS, and bitrate directly inside `PhoenixMediaEngine`.
+
 - **macOS:** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
 
   ```sh
@@ -276,11 +455,48 @@ The site itself lives in [sunbird-tools/site](https://github.com/sunbird-tools/s
 
 </details>
 
+## Agentic development & Vibe Coding
+
 ## Help and contributing
 
 Questions and bug reports are welcome in [Discord](https://discord.gg/HuJbSbZctZ) and [GitHub Issues](https://github.com/sunbird-tools/sunbird/issues). For a bug report, include your platform, the Sunbird version shown in Settings, the plugin involved if there is one, and what you did before it happened. Logs help, but remove tokens, message content, and anything private first.
 
 If you are changing code, read [AGENTS.md](AGENTS.md) first. It is the detailed map of the crates, build and debug workflows, signing and privacy rules, and code style. For Phoenix internals, start with the generated schema in [`docs/phoenix-356207.md`](docs/phoenix-356207.md) before decompiling anything again.
+
+Want an AI assistant (**Antigravity**, **Claude Code**, **Cursor**, **Codex**) to install, customize plugins, or update binary signatures for you? Copy the prompt from [docs/VIBE-CODE-PROMPT.md](docs/VIBE-CODE-PROMPT.md) (or expand below):
+
+<details>
+<summary>Copy-paste Vibe Code Prompt for AI Assistants</summary>
+
+```text
+You are helping me set up, customize, or maintain Discord Phoenix with Sunbird on Linux x86_64 using the fork:
+https://github.com/AtelierMizumi/sunbird (branch: linux-patches).
+
+Key architecture facts (do NOT assume Electron/BetterDiscord):
+1. Discord Phoenix is a native Rust GPUI desktop client (NOT Electron). BetterDiscord JS plugins cannot be loaded directly.
+2. Sunbird injects `libphoenix.so` via `LD_PRELOAD` and runs TypeScript/JS plugins inside QuickJS (`crates/runtime` + `crates/runtime-desktop`), exposing `phoenix.*` APIs defined in `crates/runtime/phoenix.d.ts`.
+3. This fork includes:
+   - `crates/sigs/src/locate/stream_engine.rs`: engine vtable locator (`stream_quality_vtable`), with preset unlock handled by upstream `locate/stream.rs`
+   - `crates/runtime-desktop/src/stream_override.rs`: runtime-toggleable Go Live 1080p/1440p/Source 60FPS unlock (`set_preset_unlock`, `set_engine_override`)
+   - `crates/runtime-desktop/src/soundshare_fix.rs`: PipeWire `Error: 1001` fix hooking `pa_context_get_sink_input_info{,_list}` to filter corked (`corked != 0`), `speech-dispatcher*`, and `pulse.idle.timeout` sinks
+   - `plugins/stream-unlock`: standard Sunbird plugin exposing toggles in Settings → Sunbird → Plugins
+   - `packaging/arch/PKGBUILD`: Arch Linux package (`sunbird-phoenix-bin`)
+   - `scripts/install-linux.sh`: generic Linux one-line installer
+   - `scripts/sunbird-stats.sh`: live Go Live encoder/bitrate/FPS diagnostic HUD
+
+First, inspect my system (distro, display server/launcher like Niri/Hyprland/KDE/GNOME, where my Discord Phoenix AppImage/binary lives, and whether `libphoenix.so` is already installed).
+Then ask me or proceed with what I want:
+- Option A (Install / Fix Launcher): Install via `packaging/arch/PKGBUILD` (`makepkg -si`) on Arch-based distros or `scripts/install-linux.sh` on other distros, and lock `~/.local/share/applications/com.discord.libdiscord.desktop` (`chmod 444`) so the AppImage never bypasses `LD_PRELOAD`.
+- Option B (Vibe-code a new Sunbird plugin): Read `AGENTS.md`, `crates/runtime/phoenix.d.ts`, and `plugins/stream-unlock/src/index.ts`, write a new plugin under `plugins/<name>/`, bundle it with `esbuild` (`node web/tools/bundle-plugins.ts`), and install it to `~/.local/share/discord-phoenix/sunbird/plugins/`.
+- Option C (Update after Discord Phoenix updates): Clone `AtelierMizumi/sunbird`, mount/extract the new `discord-phoenix` binary, run `cargo run -p sigscan -- <path-to-discord-phoenix> check`, update any broken locator in `crates/sigs/src/locate/stream_engine.rs`, verify with `cargo clippy -p phoenix-sigs -p phoenix-runtime-desktop -- -D warnings` and `cargo test -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-ui-desktop`, and rebuild `cargo build --release -p phoenix-loader`.
+
+Safety rules:
+- Never expose or log Discord tokens, `.env`, or `~/.ssh/*`.
+- Never kill an active Discord voice call without asking first.
+- Verify real command outputs before claiming success.
+```
+
+</details>
 
 ## Contributors
 

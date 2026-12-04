@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LIB="/usr/lib/sunbird/libphoenix.so"
+SYSTEM_PLUGIN="/usr/share/sunbird/plugins/stream-unlock.js"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+PLUGIN_DIR="${LIBDISCORD_DATA_DIR:-$DATA/discord-phoenix}/sunbird/plugins"
+PHOENIX_DESKTOP="$DATA/applications/com.discord.libdiscord.desktop"
+
+if [ "${1:-}" = "--lock-desktop" ]; then
+  mkdir -p "$DATA/applications"
+  chmod 644 "$PHOENIX_DESKTOP" 2>/dev/null || true
+  cat > "$PHOENIX_DESKTOP" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Discord Phoenix
+GenericName=Internet Messenger
+Comment=Discord Phoenix with Sunbird
+Exec=/usr/bin/sunbird-phoenix %u
+TryExec=/usr/bin/sunbird-phoenix
+Icon=com.discord.libdiscord
+StartupWMClass=com.discord.libdiscord
+Categories=Network;InstantMessaging;
+StartupNotify=true
+Terminal=false
+EOF
+  chmod 444 "$PHOENIX_DESKTOP"
+  command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" || true
+  echo "Locked $PHOENIX_DESKTOP -> /usr/bin/sunbird-phoenix"
+  exit 0
+fi
+
+DISCORD="${DISCORD_PHOENIX_BIN:-}"
+if [ -z "$DISCORD" ]; then
+  for cand in \
+    "$DATA/sunbird/app/usr/bin/discord-phoenix" \
+    "$HOME/.local/bin/discord-phoenix" \
+    /usr/bin/discord-phoenix \
+    /opt/discord-phoenix/discord-phoenix; do
+    if [ -x "$cand" ]; then
+      DISCORD="$cand"
+      break
+    fi
+  done
+fi
+if [ -z "$DISCORD" ]; then
+  DISCORD="$(ls -t \
+    "$HOME"/Applications/*[Dd]iscord*.AppImage \
+    "$HOME"/Applications/*[Pp]hoenix*.AppImage \
+    "$HOME"/Applications/*[Ss]unbird*.AppImage \
+    "$HOME"/Downloads/*[Dd]iscord*.AppImage \
+    "$HOME"/Downloads/*[Pp]hoenix*.AppImage \
+    "$HOME"/Downloads/*[Ss]unbird*.AppImage \
+    "$HOME"/Desktop/*[Dd]iscord*.AppImage \
+    "$HOME"/Desktop/*[Ss]unbird*.AppImage \
+    "$PWD"/*[Dd]iscord*.AppImage \
+    "$PWD"/*[Ss]unbird*.AppImage 2>/dev/null | head -n 1 || true)"
+fi
+
+if [ -z "$DISCORD" ] || [ ! -e "$DISCORD" ]; then
+  cat >&2 <<'EOF'
+sunbird-phoenix: could not find Discord Phoenix binary or AppImage.
+Set DISCORD_PHOENIX_BIN=/path/to/Discord.AppImage or place it in ~/Applications/.
+EOF
+  exit 1
+fi
+
+if [ -f "$SYSTEM_PLUGIN" ] && [ ! -f "$PLUGIN_DIR/stream-unlock.js" ]; then
+  mkdir -p "$PLUGIN_DIR"
+  cp -f "$SYSTEM_PLUGIN" "$PLUGIN_DIR/stream-unlock.js"
+fi
+
+# Restart uninjected discord-phoenix if already running without libphoenix.so
+for p in /proc/[0-9]*; do
+  if [ "$(cat "$p/comm" 2>/dev/null || true)" = "discord-phoenix" ]; then
+    if ! grep -q libphoenix "$p/maps" 2>/dev/null; then
+      kill "${p#/proc/}" 2>/dev/null || true
+    fi
+  fi
+done
+sleep 0.3
+
+export LD_PRELOAD="$LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+exec "$DISCORD" "$@"
